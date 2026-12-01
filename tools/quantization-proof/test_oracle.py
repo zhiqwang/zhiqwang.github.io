@@ -6,6 +6,7 @@ import math
 import random
 import struct
 import unittest
+from unittest.mock import MagicMock
 
 import numpy as np
 
@@ -37,6 +38,7 @@ class QuantizerTests(unittest.TestCase):
                 self.assertEqual(quant.encode(value), expected)
         self.assertEqual(Quantizer(1, 1).encode(F(1, 2)), 2)
         self.assertEqual(round(F(1, 2)) + 1, 1)
+        self.assertEqual(Quantizer(1, 1, 0, 1).encode(F(1, 2)), 1)
 
     def test_scale_preserves_fp32_storage_value(self):
         stored = struct.unpack('<f', struct.pack('<f', 0.1))[0]
@@ -100,6 +102,21 @@ class IntervalTests(unittest.TestCase):
             self.assertEqual(result.verdict, 'pass')
             self.assertEqual(result.expected, expected)
 
+    def test_masked_integer_has_no_value_to_certify(self):
+        quant = Quantizer(1)
+        case = scalar_case(bias=0)
+        for backing in (0, 1):
+            missing = np.ma.array(backing, mask=True, dtype=np.int8)
+            with self.subTest(backing=backing):
+                for operation in (lambda: Quantizer(missing), lambda: Quantizer(1, missing),
+                                  lambda: replace(case, x=[[missing]]),
+                                  lambda: check_interval(Interval(1, 1), quant, missing),
+                                  lambda: check_gemm(case, [[missing]])):
+                    with self.assertRaisesRegex(ValueError, 'mask'):
+                        operation()
+        present = np.ma.array(1, mask=False, dtype=np.int8)
+        self.assertEqual(check_gemm(case, [[present]]).verdict, 'pass')
+
     def test_invalid_enclosures(self):
         with self.assertRaises(ValueError):
             Interval(1, 0)
@@ -108,6 +125,74 @@ class IntervalTests(unittest.TestCase):
 
 
 class GemmTests(unittest.TestCase):
+    def test_wrapping_encoder_uses_exact_fallback(self):
+        class WrappingInt8(Quantizer):
+            def encode(self, value):
+                return (round(value / self.scale + self.zero_point) + 128) % 256 - 128
+
+        wrap = WrappingInt8(1)
+        case = replace(scalar_case(x=-128, w=-2, bias=0, sx=F(1, 256)), y_quant=(wrap,))
+        self.assertEqual(gemm_intervals(case, 0)[0][0], Interval(0, 256))
+        self.assertEqual((wrap.encode(0), wrap.encode(256)), (0, 0))
+        self.assertEqual(exact_gemm(case), ((1,),))
+        for candidate, verdict in ((0, 'fail'), (1, 'pass')):
+            result = check_gemm(case, [[candidate]], precision_bits=0)
+            self.assertEqual(result.verdict, 'inconclusive')
+            self.assertIsNone(result.elements[0][0].code_bounds)
+            exact = check_gemm(case, [[candidate]], 0, exact_fallback=True)
+            self.assertEqual(exact.verdict, verdict)
+            self.assertEqual(exact.elements[0][0].method, 'exact')
+        self.assertEqual(check_interval(Interval(1, 1), wrap, 1).verdict, 'pass')
+
+    def test_custom_input_decoder_encloses_the_value_it_represents(self):
+        class ShiftedDecoder(Quantizer):
+            def decode(self, code):
+                return super().decode(code) + 1
+
+        case = replace(scalar_case(bias=0), x_quant=ShiftedDecoder(1))
+        self.assertEqual(exact_gemm(case), ((2,),))
+        self.assertEqual(gemm_intervals(case, 0)[0][0], Interval(2, 2))
+        self.assertEqual(check_gemm(case, [[1]], 0).verdict, 'fail')
+
+    def test_fixed_width_fraction_preserves_interval_and_exact_verdicts(self):
+        cases = (
+            (1, 256, 511, 24, 1, 'interval'),
+            (16, 2**28, 2**29 - 1, 0, 8, 'exact'),
+        )
+        for x, numerator, denominator, bits, expected, method in cases:
+            with self.subTest(method=method):
+                scale = F(np.int32(numerator), np.int32(denominator))
+                case = scalar_case(x=x, bias=0, sx=scale)
+                real = x * F(numerator, denominator)
+                self.assertEqual(exact_gemm(case), ((expected,),))
+                enclosure = gemm_intervals(case, bits)[0][0]
+                self.assertLessEqual(enclosure.lower, real)
+                self.assertGreaterEqual(enclosure.upper, real)
+                for candidate, verdict in ((0, 'fail'), (expected, 'pass')):
+                    result = check_gemm(case, [[candidate]], bits, exact_fallback=True)
+                    element = result.elements[0][0]
+                    self.assertEqual((result.verdict, element.expected, element.method),
+                                     (verdict, expected, method))
+
+    def test_scale_product_widens_fraction_denominators(self):
+        scale = F(1, np.int32(2**16))
+        product = F(1, 2**32)
+        case = scalar_case(bias=0, sx=scale, sw=scale, sy=product)
+        self.assertEqual(exact_gemm(case), ((1,),))
+        self.assertEqual(gemm_intervals(case, 32)[0][0], Interval(product, product))
+
+    def test_stored_bias_scale_at_rounding_boundary(self):
+        scale = np.float32(1 + 2**-23)
+        stored_bias_scale = float(scale * scale)
+        case = scalar_case(x=0, bias=1, sx=float(scale), sw=float(scale),
+                           sb=stored_bias_scale, sy=2 * stored_bias_scale)
+        product = case.x_quant.scale * case.w_quant[0].scale
+        self.assertEqual(product - case.bias_quant[0].scale, F(1, 2**46))
+        self.assertEqual(exact_gemm(case), ((0,),))
+        folded = case.y_quant[0].encode(product)  # T = 0, c = 1
+        self.assertEqual(folded, 1)
+        self.assertEqual(check_gemm(case, [[folded]]).verdict, 'fail')
+
     def test_boundary_uses_exact_fallback_without_accepting_wrong_code(self):
         case = scalar_case(bias=1, sx=F(1, 2), sb=F(1, 2**26))
         self.assertEqual(exact_gemm(case), ((1,),))
@@ -208,6 +293,30 @@ class GemmTests(unittest.TestCase):
         for dtype in (np.int8, np.uint8, np.int32):
             with self.subTest(dtype=dtype):
                 self.assertEqual(check_gemm(case, np.array([[1]], dtype=dtype)).verdict, 'pass')
+
+    def test_singleton_tensor_cannot_hide_a_boolean_or_an_extra_axis(self):
+        case = scalar_case(bias=0)
+        # Some tensor libraries implement __index__ for any one-element integer
+        # or boolean tensor. Their dtype need not expose NumPy's kind attribute.
+        for ndim, item, error in ((0, True, TypeError), (0, 1.0, TypeError), (1, 1, ValueError)):
+            leaf = MagicMock(ndim=ndim, dtype=object())
+            leaf.item.return_value = item
+            leaf.__index__.return_value = 1
+            with self.subTest(ndim=ndim, item=item):
+                for changes in ({'x': [[leaf]]}, {'w': [[leaf]]}, {'bias': [leaf]}):
+                    with self.assertRaises(error):
+                        replace(case, **changes)
+                with self.assertRaises(error):
+                    check_gemm(case, [[leaf]])
+
+    def test_array_ranks_are_checked_for_inputs_and_output(self):
+        case = scalar_case(bias=0)
+        extra_axis = np.ones((1, 1, 1), dtype=np.int8)
+        for changes in ({'x': extra_axis}, {'w': extra_axis}, {'bias': extra_axis[0]}):
+            with self.assertRaises(ValueError):
+                replace(case, **changes)
+        with self.assertRaises(ValueError):
+            check_gemm(case, extra_axis)
 
 
 class AccumulationTests(unittest.TestCase):

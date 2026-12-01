@@ -1,7 +1,7 @@
 ---
 title: 'Testing Quantized Operators: From First Principles to Mathematical Proof'
 date: 2026-09-05 13:25:00 +0800
-last_modified_at: 2026-12-01 17:07:00 +0800
+last_modified_at: 2026-12-02 00:26:00 +0800
 permalink: /posts/quantization-unit-tests-proof/
 description: 'Prove the exact reference contract for quantized operators and understand why matching inputs does not guarantee bitwise agreement with a floating-point reference.'
 categories: [Machine Learning]
@@ -18,7 +18,7 @@ Testing a quantized operator asks whether it follows the intended calculation. M
 
 Real machines also round intermediate results. Near a rounding boundary, a tiny difference can change the final integer code, so shared inputs alone do not guarantee bitwise equality. The implementation and reference need agreed rules for scaling, rounding, clipping, and intermediate arithmetic. The reference's expected code must also be justified.
 
-A simple deterministic check uses a lower and an upper bound known to contain the exact result. If increasing the input never decreases the output code, and both endpoints produce the same code, that code is correct throughout the interval. Examples and Lean proofs make these assumptions explicit. Passing sampled tests establishes agreement on the inputs checked; correctness over the full domain needs exhaustive testing or a separate proof.
+A simple deterministic check uses a lower and an upper bound known to contain the exact result. If increasing the input never decreases the output code, and both endpoints produce the same code, that code is correct throughout the interval. For a deterministic kernel, sampled tests establish agreement on the inputs checked. Extending that conclusion to the full domain requires exhaustive coverage or a separate proof.
 
 ## Introduction
 
@@ -30,7 +30,7 @@ This article develops that distinction from a small numerical example to a mathe
 
 An optional [Lean appendix](#appendix-checking-the-proof-with-lean) provides machine-checked versions of the main mathematical claims and explains their verification scope.
 
-The starting point is the testing procedure in Lei Mao's [Quantization for Neural Networks](https://leimao.github.io/article/Neural-Networks-Quantization/#Quantization-Implementation-Unit-Tests). It compares integer outputs against a floating-point reference computed from quantized and then dequantized inputs. This article proves the mathematical basis of that shared-input construction under an exact arithmetic contract. It also examines the additional conditions required for the bitwise agreement requested in Lei Mao's step 8, including a case where the posted computation paths disagree.
+Lei Mao's testing procedure compares integer outputs against a floating-point reference computed from quantized and then dequantized inputs. We prove the basis of that shared-input construction under an exact arithmetic contract. The posted paths can disagree, and they can also agree on an incorrect code. Both outcomes occur in the GEMM examples below. [Quantization for Neural Networks](https://leimao.github.io/article/Neural-Networks-Quantization/#Quantization-Implementation-Unit-Tests)
 
 ## Where quantization fits
 
@@ -112,7 +112,7 @@ The notation used throughout the article is:
 
 For tensors, quantization acts element by element. Quantized weights and biases count as inputs too, each with their own parameters. The notation initially uses one scale and zero point per tensor. The equivalence proof also applies to fixed parameters per channel, provided every element uses the correct positive scale and zero point.
 
-The placement of rounding is part of the specification. This article puts $z$ inside $R$. With ties to even, $R(0.5+1)=2$, while $R(0.5)+1=1$. Choose the convention from the specification before testing the implementation. If both the kernel and its reference move $z$ outside $R$, they agree on code $1$ even though this contract requires $2$.
+The placement of rounding is part of the specification. This article puts $z$ inside $R$. With ties to even, $R(0.5+1)=2$ and $R(0.5)+1=1$. If the output range contains both codes, a kernel and a reference that both move $z$ outside $R$ agree on code $1$ even though the contract requires $2$. With output range $[0,1]$, clipping maps both results to $1$. Choose the convention from the specification before testing the implementation.
 
 This distinction also appears in [PyTorch's quantized convolution tests, v2.5.1][pytorch-convolution]. Their comments give a ties-to-even example in which changing the order of rounding and zero-point addition changes the result by one code. Those tests explicitly accommodate that difference with `decimal=0`. This is a comparison policy for those tests, not a general allowance for one-code errors in quantized kernels.
 
@@ -419,7 +419,9 @@ The factor $s_Xs_W/s_Y$ converts the accumulator into output-code units. This co
 
 An implementation satisfies the ideal specification if it computes Equation (6) without unintended overflow and performs Equation (7) with the required arithmetic. Both conditions matter: low-bit inputs do not imply that their products or sums fit in the same low-bit type. Widening must also happen before a subtraction or multiplication that could overflow.
 
-A useful special case is $s_b=s_Xs_W$ and $z_b=0$, which puts the bias in the same units as the accumulator. LiteRT's [8-bit quantization specification](https://developers.google.com/edge/litert/conversion/tensorflow/quantization/quantization_spec) uses this relationship for convolution biases. The general formula above allows other bias parameters.
+When $s_b=s_Xs_W$ **as exact values** and $z_b=0$, the bias code can be added directly to $T_{ij}$ before requantization. A contract can define the bias scale implicitly as that product. LiteRT specifies the input-scale product for convolution biases. [LiteRT 8-bit quantization specification](https://developers.google.com/edge/litert/conversion/tensorflow/quantization/quantization_spec)
+
+When $s_b$ is supplied as separate FP32 metadata, Equation (7) uses the value of those stored bits. For example, take $s_X=s_W=1+2^{-23}$. Their exact product is $1+2^{-22}+2^{-46}$, but the nearest FP32 product stored in $s_b$ is $1+2^{-22}$. Let $T_{ij}=0$, $c_j=1$, $s_Y=2s_b$, and all zero points be zero. With nearest-even rounding and an output range containing $0$ and $1$, Equation (7) gives $R(s_b/s_Y)=R(1/2)=0$. Folding the bias into the accumulator would give $R(s_Xs_W/s_Y)=1$, since its argument is just above $1/2$.
 
 #### A checkable accumulation bound
 
@@ -432,7 +434,7 @@ M_W&=\max_{b\in C_W}|b-z_W|.
 \end{aligned}
 $$
 
-Suppose $s_b=s_Xs_W$. The integer added to the accumulator is then $c_{\mathrm{acc}}=c-z_b$, where $c$ is the stored bias code. Assume the widened operands and centered subtractions fit INT32. For a nonempty dot product, a sufficient condition for each product, every accumulation prefix and the final bias addition to fit INT32 is
+Suppose the exact scale equality $s_b=s_Xs_W$ holds. The integer added to the accumulator is then $c_{\mathrm{acc}}=c-z_b$, where $c$ is the stored bias code. Assume the widened operands and centered subtractions fit INT32. For a nonempty dot product, a sufficient condition for each product, every accumulation prefix and the final bias addition to fit INT32 is
 
 $$
 \begin{equation}
@@ -714,7 +716,34 @@ $$
 
 Both the dot product and the bias-adjusted integer accumulator fit INT32. The decoded products are powers of two and sum exactly to $0.5$ in this example. Adding the decoded bias lands halfway between adjacent FP32 values, so nearest-even floating-point addition returns $0.5$. The scaled accumulator gives the exact output code `1` and the FP32 reference gives `0`, even with the common bias-scale constraint.
 
-The standalone reproduction checks both cases against the exact oracle and prints the intermediate dtypes and output codes. Run it from the repository root with Python 3.12 or later and the version of NumPy 2.x pinned in `uv.lock`. [Reproduction script](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/leimao_gemm_counterexample.py) · [Project configuration](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/pyproject.toml)
+#### When the two paths agree on the wrong code
+
+Change just the bias scale in the first example from $2^{-26}$ to $2^{-55}$. The exact value is still above $1/2$. Now even the FP64 addition rounds back to $1/2$, so both paths emit code `0`. Both of step 8's equality assertions pass, although the ideal code is `1`.
+
+The same failure is possible with an accumulator-unit bias. Let $k=2^{24}$, take a zero dot product and an INT32 bias code $c=k+1$. Set $s_X=s_b=(k-1)/2^{49}$, $s_W=s_Y=1$, $z_Y=63$, and all other zero points to zero. The exact argument to integer rounding is
+
+$$
+63+\frac{(k+1)(k-1)}{2^{49}}=63.5-2^{-49}.
+$$
+
+The ideal code is `63`. Adding the output zero point in FP64 rounds the argument to `63.5`. The FP32 path also reaches `63.5`, and both return the even code `64`. Each scale is exactly representable in FP32.
+
+#### When only the posted quantized path is wrong
+
+Take $p=2^{18}$ copies of $A_k=z_X=-128$ and $B_k=-64$ with $z_W=0$. Use zero bias, $s_X=s_W=2^{-16}$, $s_b=2^{-32}$, $s_Y=1$ and $z_b=z_Y=0$. Every activation decodes to zero, so every centered product and the FP32 result are exactly zero.
+
+In the posted expansion of Equation (6), the raw INT32 dot product $2^{31}$ wraps to $-2^{31}$. On 64-bit NumPy the column sum produces an INT64 zero-point correction of $+2^{31}$. Subtracting it gives $-2^{32}$. Multiplying by $2^{-32}$ yields output code `−1` without clipping. The modular cancellation discussed after Equation (6) requires *all* of its terms to use the same modulus.
+
+| Boundary case | Ideal code | Posted quantized path | Posted FP32 reference |
+| --- | ---: | ---: | ---: |
+| Independent bias, $1/2+2^{-26}$ | 1 | 1 | 0 |
+| Accumulator-unit bias, $1/2+2^{-25}$ | 1 | 1 | 0 |
+| Independent bias, $1/2+2^{-55}$ | 1 | 0 | 0 |
+| Accumulator-unit bias, $63.5-2^{-49}$ | 63 | 64 | 64 |
+| Zero centered dot, mixed-width correction | 0 | −1 | 0 |
+{: .table-text-wrap}
+
+The standalone reproduction checks all five triples against the rational oracle. It prints the normalized arguments and checks equality of both the codes and their decoded outputs. Run it from the repository root with Python 3.12 or later and the NumPy 2.x release pinned in `uv.lock`. [Reproduction script](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/leimao_gemm_counterexample.py) · [Project configuration](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/pyproject.toml)
 
 ```sh
 cd tools/quantization-proof
@@ -775,7 +804,7 @@ q_{\mathrm{ref}}=q_{\mathrm{impl}}=q_*.
 \end{equation}
 $$
 
-For tensors, the condition must hold for every output element. Equal codes subsequently produce identical floating-point bit patterns when decoded by the same deterministic implementation with the same parameters, data type, and floating-point environment.
+To certify a whole tensor using Equation (14), apply this sufficient condition to every output element. Equal codes subsequently produce identical floating-point bit patterns per element when decoded by the same deterministic implementation with the same parameters, data type, and floating-point environment.
 
 For example, $t=2.2$ has margin $0.3$, so errors strictly below $0.3$ cannot change its code. At $t=2.5$, the margin is zero; exact ties need separate analysis using the tie rule. Equation (14) is sufficient, not necessary: clipping can also make different rounded integers produce the same final code.
 
@@ -790,9 +819,21 @@ $$
 
 The reference error equals the margin and lands exactly on $0.5$. Ties-to-even produces code $0$, while the other path produces code $1$. Thus replacing $<$ by $\le$ in the general condition is invalid. Neither Equation (13) nor Equation (14) supplies a program's error bounds; those remain separate proof obligations.
 
+Often only an estimate $\hat t$ of the ideal $t$ is available. Suppose $|t-\hat t|\le\eta$, with $\eta$ and both path error bounds in output-code units. Choose a nearest half-integer $h$ to $t$. The triangle inequality gives $m(\hat t)\le|\hat t-h|\le\eta+|t-h|=\eta+m(t)$. Thus $m(t)\ge m(\hat t)-\eta$, and Equation (14) gives
+
+$$
+\begin{equation}
+\max(\varepsilon_{\mathrm{ref}},\varepsilon_{\mathrm{impl}})+\eta<m(\hat t)
+\quad\Longrightarrow\quad q_{\mathrm{ref}}=q_{\mathrm{impl}}=q_*.
+\tag{14a}
+\end{equation}
+$$
+
+For example, let the exact value be $15/32$, the reference and estimate both be $12/32$, and the implementation's argument be $17/32$. The maximum path error $3/32$ is smaller than $m(\hat t)=4/32$, yet the paths round to `0` and `1`. Here $\eta=3/32$ and the true margin is $1/32$. Including $\eta$ correctly leaves the result uncertified. When computing the right side numerically, use a certified lower bound on $m(\hat t)$.
+
 ### When comparison with the reference establishes correctness
 
-To justify a unit-test oracle, first establish the reference's code independently of the implementation under test. For example, the one-sided bound $\varepsilon_{\mathrm{ref}}<m(t)$ proves
+To justify a unit-test oracle, first establish the reference's code independently of the implementation under test. For example, the absolute error bound $|\delta_{\mathrm{ref}}|\le\varepsilon_{\mathrm{ref}}<m(t)$ for the reference path alone proves
 
 $$
 \begin{equation}
@@ -814,9 +855,9 @@ K(q)=K_{\mathrm{spec}}(q).
 \end{equation}
 $$
 
-This result assumes no correctness property or error bound for $K$. Once the reference code is certified, a matching result establishes correctness for that input, and a mismatch establishes failure to implement the exact specification for that input. Reference certification may use exact arithmetic or the [deterministic interval certificate](#a-deterministic-interval-certificate) below.
+Once exact arithmetic or an interval certificate establishes $K_{\mathrm{spec}}(q)=c$, compare the candidate directly with $c$. To use an existing floating-point program as the reference in Equation (15), first check that $\operatorname{Ref}_{\mathrm{fp}}(q)=c$ as well. For $1/2+2^{-26}$ the interval example below certifies `1`, while the actual FP32 reference returns `0`. No error bound on the candidate is needed. [Deterministic interval certificate](#a-deterministic-interval-certificate)
 
-The equivalence applies input by input wherever reference validity has been proved. Passing a tested subset $T$ of those inputs establishes agreement on $T$; correctness on the full domain still requires exhaustive coverage or a separate proof.
+The equivalence applies input by input wherever reference validity has been proved. For a deterministic $K$, passing a tested subset $T$ establishes agreement on $T$. An exhaustive test or a separate proof can establish correctness on the full domain.
 
 ### A conditional bound of one code value
 
@@ -887,9 +928,9 @@ The same proof covers saturation plateaus. With this quantizer, $Q(128)=Q(130)=1
 
 ### An executable GEMM certificate
 
-The companion [oracle implementation](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/oracle.py) makes the enclosure construction explicit for rational GEMM. It accepts nonempty integer matrices and fixed quantizers, with separate weight, bias and output parameters for each output column. It validates shapes, legal input codes, positive finite scales and nonempty code ranges.
+The companion oracle constructs enclosures for rational GEMM, with separate weight, bias and output parameters per column. It validates nonempty matrix shapes, legal input codes, positive finite scales and nonempty code ranges. It checks tensor rank before iteration and requires a known scalar integer for each code. Boolean codes, extra singleton dimensions and masked values are rejected before conversion can hide them. [Oracle implementation](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/oracle.py)
 
-For each output, it computes the centered dot product $T$ using unbounded Python integers. At precision $b$, it encloses a rational coefficient $v$ by outward rounding onto a dyadic grid:
+For each output, it computes the centered dot product $T$ using unbounded Python integers. The interval passed to `check_interval` bounds the decoded output $r$ in real-value units. The function applies the output quantizer, including division by $s_Y$ and addition of $z_Y$. An interval already expressed in the code units of Equation (14) can be converted back with $r=s_Y(t-z_Y)$. At precision $b$, the GEMM oracle encloses a rational coefficient $v$ by outward rounding onto a dyadic grid.
 
 $$
 \begin{equation}
@@ -898,7 +939,9 @@ I_b(v)=\left[\frac{\lfloor 2^b v\rfloor}{2^b},\frac{\lceil 2^b v\rceil}{2^b}\rig
 \end{equation}
 $$
 
-The decoded result is enclosed by $T I_b(s_Xs_W)+(c-z_b)I_b(s_b)$. Multiplication by a negative integer reverses the interval endpoints; interval addition adds lower endpoints and upper endpoints separately. All of these calculations use exact integers or `Fraction`, so they introduce no unaccounted floating-point rounding. The final quantizer evaluates both endpoints exactly, using the stored output scale. This encloses the ideal result; it is not an error model for FP32 accumulation.
+The decoded result is enclosed by $T I_b(s_Xs_W)+(c-z_b)I_b(s_b)$. Multiplication by a negative integer reverses the interval endpoints. Interval addition adds lower endpoints and upper endpoints separately.
+
+A `Fraction` can retain a NumPy integer as its numerator or denominator. For example, rounding `Fraction(np.int32(256), 511)` outward at $b=24$ requires the numerator $256\cdot2^{24}=2^{32}$. With NumPy's default INT32 scalar arithmetic that product wraps to zero and gives a false enclosure. The oracle converts both components to Python `int` before arithmetic, so the enclosure and the exact fallback both use unbounded integers. The final quantizer evaluates both endpoints exactly with the stored output scale. This certifies the ideal GEMM result. FP32 accumulation needs separate bounds on its rounding errors.
 
 `check_gemm` returns one of three verdicts for each element and for the tensor:
 
@@ -909,7 +952,9 @@ The decoded result is enclosed by $T I_b(s_Xs_W)+(c-z_b)I_b(s_b)$. Multiplicatio
 | Endpoint codes differ and the candidate lies within their range | `inconclusive` |
 {: .table-text-wrap}
 
-Any failing element makes the tensor fail; otherwise any inconclusive element makes the tensor inconclusive. With `exact_fallback=True`, unresolved elements are compared with a separate exact `DQ → products → sum + bias → Q` reference. This also resolves exact ties, for which repeatedly refining a non-singleton interval alone need not terminate. The result retains the original code bounds, the certified expected code when available, and whether interval reasoning or exact fallback decided it.
+These endpoint verdicts apply to the built-in nearest-even affine output quantizer. For a custom encoder and a non-singleton interval, the interval step returns `inconclusive` and leaves `code_bounds` unset. Equal endpoint codes alone cannot establish monotonicity. For example, take $T=256$, $s_Xs_W=1/256$ and zero bias. A zero-bit coefficient enclosure gives the decoded interval $[0,256]$, which contains the exact result `1`. An INT8 wrapping encoder with output scale `1` and zero point `0` maps both endpoints to `0`, but maps the actual result to `1`. A singleton interval gives the exact input to any fixed deterministic encoder.
+
+Any failing element makes the tensor fail. Otherwise any inconclusive element makes it inconclusive. With `exact_fallback=True`, the checker evaluates unresolved elements against the exact `DQ → products → sum + bias → Q` path, including the selected output encoder. This also resolves exact ties. When an input decoder is customized, the oracle encloses the directly decoded result to account for its arithmetic. Each element records the method used, the original code bounds when certified, and the expected code when known.
 
 Run the standard-library demonstration from the repository root:
 
@@ -942,9 +987,11 @@ Using FP64 instead of FP32 can reduce reference error, but higher precision alon
 
 The companion [gemmlowp model](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/gemmlowp_model.py) specifies one path using the [upstream scalar INT32 primitives at revision `16e8662`](https://github.com/google/gemmlowp/blob/16e8662c34917be0065110bfcd9cc27d30f52fdf/fixedpoint/fixedpoint.h). It checks the centered accumulation and accumulator-unit bias, applies `SaturatingRoundingDoublingHighMul` with a nonnegative supplied multiplier, applies `RoundingDivideByPOT` with a supplied right shift from 0 to 31, adds the output zero point, then clips to INT8. Each non-saturating INT32 operation must fit. Multiplier selection and left shifts are outside this small model.
 
-The two primitives have different halfway rules: the high multiply resolves ties toward positive infinity, while the right shift resolves ties away from zero. For accumulator `1`, multiplier $2^{30}$ and right shift `1`, they produce `1` and then `1`. A single exact multiplication by the effective ratio $1/4$ followed by nearest-even rounding instead produces `0`. Both answers have a precise contract; replacing the backend's two stages with one rounding would change its behavior.
+The high multiply resolves halfway cases toward positive infinity and the right shift resolves them away from zero. For accumulator `1`, multiplier $2^{30}$ and right shift `1`, the two stages produce `1` and then `1`. A single multiplication by the effective ratio $1/4$ with nearest-even rounding produces `0`.
 
-The [upstream comparison](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/check_gemmlowp.py) downloads headers from that immutable revision into a temporary directory, compiles a small C++ probe, and checks 2590 boundary and seeded cases against the Python model. It exercises the scalar rounding primitives and their composition, including negative ties, saturation and zero-point addition. It does not validate a deployed SIMD or device GEMM kernel. With `g++` and network access, run:
+The executable output stage also resolves an ambiguity in the upstream public header. With accumulator `-2`, multiplier $2^{30}$, right shift `1` and zero output offset, the high multiply gives `-1`. The header's positive-nudge formula would shift $(-1+1)$ to `0`. The implementation calls `RoundingDivideByPOT(-1, 1)` and returns `-1`. The Python model follows this executable stage. Upstream assumes arithmetic right shift for negative signed integers. The C++11 probe checks that `-3 >> 1` gives `-2` on the host. [Public header formula](https://github.com/google/gemmlowp/blob/16e8662c34917be0065110bfcd9cc27d30f52fdf/public/output_stages.h#L74-L85) · [Scalar output stage](https://github.com/google/gemmlowp/blob/16e8662c34917be0065110bfcd9cc27d30f52fdf/internal/output.h#L132-L143) · [Signed shift assumption](https://github.com/google/gemmlowp/blob/16e8662c34917be0065110bfcd9cc27d30f52fdf/fixedpoint/fixedpoint.h#L137-L143)
+
+The upstream comparison compiles headers from the pinned revision in a temporary directory and checks 2,590 boundary and seeded cases against the Python model. It tests the individual primitives and runs the upstream fixed-point output stage followed by its INT8 saturating cast, including the negative halfway case above. The check covers scalar arithmetic on the host. Run it with `g++` and network access. [Comparison script](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/check_gemmlowp.py)
 
 ```sh
 python tools/quantization-proof/check_gemmlowp.py
@@ -976,7 +1023,7 @@ The suite also deliberately omits a zero point, swaps channel parameters, change
 
 The oracle rejects boolean codes before integer conversion. In NumPy 2.2.6, `operator.index(np.bool_(True))` still returns `1` with a `DeprecationWarning`. In 2.5.5 it raises `TypeError`. A regression test passes a boolean tensor to a GEMM whose expected integer code is `1` and checks for the exception.
 
-From the repository root, run the unit tests, both GEMM counterexamples, the oracle demonstration and all Python code blocks in this article.
+From the repository root, run the unit tests, all five GEMM boundary cases, the oracle demonstration and all Python code blocks in this article.
 
 ```sh
 cd tools/quantization-proof
@@ -1003,6 +1050,8 @@ $$
 $$
 
 Pick an untested input $q_0\in\Omega\setminus T$. Define $K$ to return the specified output $K_{\mathrm{spec}}(q)$ everywhere except at $q_0$, where it returns a different legal output. It passes every test in $T$ and fails at $q_0$. If $C_y$ contains a single output, every implementation returning legal outputs already agrees with the specification on all of $\Omega$.
+
+Here $K$ is a deterministic function. If a kernel permits several reduction orders, a match certifies the observed execution. For example, in FP32 with ties to even, $(2^{24}+1)-2^{24}$ gives `0` and $(2^{24}-2^{24})+1$ gives `1`. A guarantee for all executions must fix the order or cover every permitted schedule $\omega$ in $K(q,\omega)$, even when the input codes are exhaustively tested.
 
 The ReLU example exhausts a small scalar domain for fixed parameters. Its algebraic proof covers all parameter choices satisfying the stated assumptions. For matrix multiplication, exhaustive tensor inputs are usually impractical, so algebraic derivation, boundary cases, randomized comparisons, and checks of the actual machine arithmetic provide complementary evidence.
 
@@ -1060,6 +1109,7 @@ The first branch substitutes `Qx x` into integer correctness. The second applies
 | Integer-rounding facts in (11), (12) | `exact_sum_and_half_round_differ` |
 | Rounding stability within an open cell | `rounding_stable_in_cell`, `nearestEven_in_cell` |
 | Equality to the ideal code under certified error bounds (14), in cell form | `quantized_paths_eq_of_error_bounds` |
+| Estimated-center condition (14a), in cell form | `quantized_paths_eq_of_estimated_center` |
 | Correctness-test equivalence (15) for a certified reference cell | `reference_test_iff_in_cell` |
 | Conditional one-code difference bound (16) | `quantized_difference_le_one`, `nearestEven_error_le_half` |
 | Deterministic interval enclosure and endpoint certificate (17), (18) | `quantizer_interval_enclosure`, `quantizer_interval_certificate` |
@@ -1077,7 +1127,7 @@ m_n(t)=\min\left(t-\left(n-\tfrac12\right),\left(n+\tfrac12\right)-t\right).
 \end{equation}
 $$
 
-The stability theorem proves that errors whose magnitudes are strictly below this margin leave both rounded results equal to $n$. The certified-bound and reference-test lemmas use the same explicit margin, and the reference-test lemma makes no correctness assumption about the candidate output. Inside the cell, the margin is the distance to the nearest half-integer boundary in Equation (13). The project checks these explicit-margin statements; the identification with the distance-to-a-set notation is not itself formalized.
+Errors strictly below this margin leave both rounded values equal to $n$. For Equation (14a), Lean uses $|t-\hat t|\le\eta$ to bound both distances to the cell edges at the ideal value. The reference-test lemma uses the same cell margin and makes no correctness assumption about the candidate output. Inside the cell, the margin equals the distance to the nearest half-integer in Equation (13). The machine check uses the explicit cell form.
 
 The one-code bound is proved from the nearest-rounding error bound $\lvert R(u)-u\rvert\le1/2$ and the fact that clipping cannot enlarge a difference. The project also proves this rounding bound for `nearestEven` and checks the two-code difference at the excluded endpoint $\lvert a-b\rvert=1$.
 
@@ -1098,7 +1148,7 @@ MATHLIB_NO_CACHE_ON_UPDATE=1 lake exe cache get Mathlib.Data.Real.Archimedean Ma
 uv run --locked python verify.py --backend
 ```
 
-The verifier runs `lake build` and directly rechecks the proof source with warnings treated as errors, then audits the axiom dependencies of the main theorems. The abstract `correct_iff_fake` theorem and the two generic interval-certificate lemmas depend on no axioms. The reported concrete arithmetic proofs use Lean's standard `propext`, `Classical.choice`, and `Quot.sound`; none reports `sorryAx`. This checks the stated mathematical implications for all inputs satisfying their hypotheses. Checking a deployed kernel still requires evidence that its actual computation implements the formal specification.
+The verifier runs `lake build`, rechecks the proof source with warnings treated as errors and requires axiom reports for an independent list of declarations covering the table above. It requires empty dependencies for `correct_iff_fake`, `quantizer_interval_enclosure` and `quantizer_interval_certificate`. Other reports may use only `propext`, `Classical.choice` and `Quot.sound`. This checks the mathematical implications for inputs satisfying their hypotheses. A deployed kernel still needs evidence that it implements the specification.
 
 [pytorch-qmatmul]: https://github.com/pytorch/pytorch/blob/v2.5.1/test/quantization/core/test_quantized_op.py#L1180-L1189
 [pytorch-convolution]: https://github.com/pytorch/pytorch/blob/v2.5.1/test/quantization/core/test_quantized_op.py#L5100-L5117

@@ -1,9 +1,9 @@
 """A specified scalar requantization path, separate from the ideal oracle.
 
-Models gemmlowp's INT32 high multiply followed by a rounding right shift,
-then zero-point addition and INT8 saturation. Multiplier selection and left
-shifts are outside this small contract. See check_gemmlowp.py for a comparison
-with the pinned upstream C++ primitives, rather than another Python copy.
+Models the executable OutputStageQuantizeDownInt32ByFixedPoint followed by
+OutputStageSaturatingCastToInt8. Multiplier selection and left shifts are
+outside this contract. check_gemmlowp.py compares the primitives and both
+output stages with the pinned scalar C++ implementation.
 """
 
 from oracle import checked_centered_dot, integer
