@@ -1,7 +1,9 @@
 """Run the same article, Python and Lean checks locally and in CI.
 
-python tools/quantization-proof/verify.py --python-only
-python tools/quantization-proof/verify.py --backend
+Run from this directory.
+
+    uv run --locked python verify.py --backend
+    uv run --locked python verify.py --python-only
 
 The full check needs the pinned Lean toolchain and Mathlib cache. --backend also
 needs g++ and network access to the pinned gemmlowp headers.

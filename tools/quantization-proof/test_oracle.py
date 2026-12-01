@@ -7,6 +7,8 @@ import random
 import struct
 import unittest
 
+import numpy as np
+
 from oracle import (
     GemmCase, Interval, Quantizer, centered_dot_bound, check_gemm,
     check_interval, checked_centered_dot, exact_gemm, gemm_intervals,
@@ -196,8 +198,29 @@ class GemmTests(unittest.TestCase):
             check_gemm(case, ((1, 2),))
         self.assertEqual(check_gemm(case, ((128,),)).verdict, 'fail')
 
+    def test_numpy_boolean_codes_are_rejected(self):
+        case = scalar_case(bias=0)  # 1 * 1 + 0 has expected code 1.
+        for code in (np.bool_(True), np.bool_(False), np.array(True)):
+            with self.subTest(code=repr(code)), self.assertRaises(TypeError):
+                case.x_quant.decode(code)
+        with self.assertRaisesRegex(TypeError, 'boolean'):
+            check_gemm(case, np.array([[True]]))
+        for dtype in (np.int8, np.uint8, np.int32):
+            with self.subTest(dtype=dtype):
+                self.assertEqual(check_gemm(case, np.array([[1]], dtype=dtype)).verdict, 'pass')
+
 
 class AccumulationTests(unittest.TestCase):
+    def test_nonzero_bias_zero_point_at_int32_limit(self):
+        quant = Quantizer(1, qmin=0, qmax=1)
+        limit = 2**31 - 1
+        bias_code, bias_zero_point = limit - 1, -1
+        addend = bias_code - bias_zero_point
+        self.assertEqual(centered_dot_bound(1, quant, quant, bias=addend), limit + 1)
+        self.assertEqual(checked_centered_dot([0], [1], bias=addend), limit)
+        with self.assertRaises(OverflowError):
+            checked_centered_dot([1], [1], bias=addend)
+
     def test_int32_worst_case_boundary(self):
         quant = Quantizer(1, -128)
         self.assertLessEqual(centered_dot_bound(33025, quant, quant), 2**31 - 1)
