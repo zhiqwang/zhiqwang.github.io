@@ -253,6 +253,21 @@ theorem quantized_paths_eq_of_error_bounds (R : ℝ → ℤ)
     quantized_eq_of_error_bound R nearest lo hi n t dimpl εimpl himpl
       (lt_of_le_of_lt (le_max_right _ _) hmargin)⟩
 
+/-- Equation (14a). The uncertainty in the estimated center consumes part of its margin. -/
+theorem quantized_paths_eq_of_estimated_center (R : ℝ → ℤ)
+    (nearest : ∀ (n : ℤ) (u : ℝ),
+      (n : ℝ) - 1 / 2 < u → u < (n : ℝ) + 1 / 2 → R u = n)
+    (lo hi n : ℤ) (t estimate dref dimpl εref εimpl η : ℝ)
+    (href : |dref| ≤ εref) (himpl : |dimpl| ≤ εimpl) (hcenter : |t - estimate| ≤ η)
+    (hmargin : max εref εimpl + η <
+      min (estimate - ((n : ℝ) - 1 / 2)) (((n : ℝ) + 1 / 2) - estimate)) :
+    clip lo hi (R (t + dref)) = clip lo hi (R t) ∧
+      clip lo hi (R (t + dimpl)) = clip lo hi (R t) := by
+  apply quantized_paths_eq_of_error_bounds R nearest lo hi n t dref dimpl εref εimpl href himpl
+  obtain ⟨hleft, hright⟩ := lt_min_iff.mp hmargin
+  obtain ⟨hlower, hupper⟩ := abs_le.mp hcenter
+  exact lt_min (by linarith only [hleft, hlower]) (by linarith only [hright, hupper])
+
 /-- Equation (15) on a certified cell. No correctness assumption on `actual`. -/
 theorem reference_test_iff_in_cell (R : ℝ → ℤ)
     (nearest : ∀ (n : ℤ) (u : ℝ),
@@ -410,17 +425,27 @@ theorem exact_sum_and_half_round_differ :
     nearestEven ((1 / 2 : ℝ) + 1 / 2 ^ 26) = 1 ∧ nearestEven (1 / 2) = 0 := by
   norm_num [nearestEven]
 
+/-- The estimate in the example after (14a) overstates the ideal margin. -/
+example :
+    max |(12 / 32 : ℝ) - 15 / 32| |(17 / 32 : ℝ) - 15 / 32| < 1 / 2 - 12 / 32 ∧
+      nearestEven (12 / 32) = 0 ∧ nearestEven (17 / 32) = 1 := by
+  norm_num [nearestEven]
+
 #print axioms correct_iff_fake
 #print axioms Affine.encode_decode
+#print axioms Affine.decode_injective
+#print axioms Affine.decoded_difference
 #print axioms Affine.correct_iff_fake_affine
 #print axioms Affine.relu_correct
 #print axioms centered_dot_expansion
 #print axioms decoded_dot
 #print axioms requantize_argument
 #print axioms matmul_reference_entry
+#print axioms error_decomposition
 #print axioms rounding_stable_in_cell
 #print axioms quantized_eq_of_error_bound
 #print axioms quantized_paths_eq_of_error_bounds
+#print axioms quantized_paths_eq_of_estimated_center
 #print axioms reference_test_iff_in_cell
 #print axioms clip_nonexpansive
 #print axioms quantized_difference_le_one

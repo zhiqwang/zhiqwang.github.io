@@ -1,87 +1,90 @@
-"""Reproduce two zero-point-zero GEMM boundary cases.
+"""Compare the ideal GEMM, Lei Mao's scaled integer path and its FP32 reference.
 
-Source of the computation paths:
-https://leimao.github.io/article/Neural-Networks-Quantization/
+The expressions follow the published gemm.py on 64-bit NumPy, including the
+INT32 matrix product, INT64 correction sums and order of zero-point addition.
+Source: https://leimao.github.io/article/Neural-Networks-Quantization/
 
-Every zero point is zero, so the zero-point correction terms vanish. The
-Python float scales and NumPy array dtypes reproduce the two arithmetic paths.
-
-Run from this directory.
-
-    uv run --locked python leimao_gemm_counterexample.py
+Run from this directory with uv run --locked python leimao_gemm_counterexample.py.
 """
-
-from fractions import Fraction
 
 import numpy as np
 
-from oracle import GemmCase, Quantizer, exact_gemm, check_gemm
+from oracle import GemmCase, Quantizer, check_gemm, exact_gemm
 
 
-def decode_fp32(codes, scale):
-    return (codes.astype(np.int32) * scale).astype(np.float32)
+def repeated_dot(*, sx, sb, x=1, w=1, bias=1, length=1, sw=1, zx=0, zy=0):
+    """One output entry with constant operand codes along the reduction axis."""
+    return GemmCase(((x,) * length,), ((w,),) * length, (bias,),
+                    Quantizer(sx, zx), (Quantizer(sw),),
+                    (Quantizer(sb, qmin=-2**31, qmax=2**31-1),), (Quantizer(1, zy),))
 
 
-def output_codes(values, scale):
-    scaled = values * (1 / scale)
-    return np.clip(np.rint(scaled), -128, 127).astype(np.int8)
+def decode_fp32(codes, scale, zero_point=0):
+    return (scale * (codes.astype(np.int32, copy=False) - zero_point)).astype(np.float32)
 
 
-def reproduce(name, x_code, w_code, b_code, sx, sw, sb, sy):
-    x = decode_fp32(x_code, sx)
-    w = decode_fp32(w_code, sw)
-    b = decode_fp32(b_code, sb)
-    fp_result = np.matmul(x, w) + b
-    fp_code = output_codes(fp_result, sy)
+def round_int8(argument):
+    return np.clip(np.rint(argument), -128, 127).astype(np.int8)
 
-    accumulator = np.matmul(x_code.astype(np.int32), w_code.astype(np.int32))
-    scaled_bias = b_code.astype(np.int32) * (sb / sy)
-    scaled_result = scaled_bias + accumulator * (sx * sw / sy)
-    integer_path_code = output_codes(scaled_result, 1.0)
 
-    case = GemmCase(x_code, w_code, b_code[0],
-                    Quantizer(sx), (Quantizer(sw),),
-                    (Quantizer(sb, qmin=-2**31, qmax=2**31-1),), (Quantizer(sy),))
-    exact_result = sum(Fraction(int(a)) * Fraction.from_float(sx)
-                       * Fraction(int(b)) * Fraction.from_float(sw)
-                       for a, b in zip(x_code[0], w_code[:, 0]))
-    exact_result += Fraction(int(b_code.item())) * Fraction.from_float(sb)
+def reproduce(name, case, expected_codes):
+    xq, wq, bq, yq = case.x_quant, case.w_quant[0], case.bias_quant[0], case.y_quant[0]
+    sx, sw, sb, sy = (float(q.scale) for q in (xq, wq, bq, yq))
+    zx, zw, zb, zy = (q.zero_point for q in (xq, wq, bq, yq))
+    # The posted functions widen input and bias codes to INT32 before arithmetic.
+    x = np.asarray(case.x, dtype=np.int32)
+    w = np.asarray(case.w, dtype=np.int32)
+    bias = np.asarray([case.bias], dtype=np.int32)
+
+    fp_result = np.matmul(decode_fp32(x, sx, zx), decode_fp32(w, sw, zw)) + decode_fp32(bias, sb, zb)
+    fp_argument = (1 / sy) * fp_result + zy
+    fp_code = round_int8(fp_argument)
+
+    raw_dot = np.matmul(x, w)
+    row_sum = x.sum(axis=1, keepdims=True, dtype=np.int64)
+    column_sum = w.sum(axis=0, keepdims=True, dtype=np.int64)
+    corrected_dot = raw_dot - zw * row_sum - zx * column_sum + w.shape[0] * zx * zw
+    integer_argument = zy + (sb / sy) * (bias - zb) + (sx * sw / sy) * corrected_dot
+    integer_code = round_int8(integer_argument)
+
+    dot = sum((a - zx) * (row[0] - zw) for a, row in zip(case.x[0], case.w))
+    ideal_argument = (xq.scale * wq.scale * dot + bq.decode(case.bias[0])) / yq.scale + zy
     exact_code = exact_gemm(case)[0][0]
-    codes_equal = np.array_equal(integer_path_code, fp_code)
-    decoded_equal = np.array_equal(
-        decode_fp32(integer_path_code, sy), decode_fp32(fp_code, sy)
-    )
+    observed = (exact_code, integer_code.item(), fp_code.item())
+    assert observed == expected_codes, (name, observed, expected_codes)
+    assert fp_argument.dtype == np.float32 and integer_argument.dtype == np.float64
+    codes_equal = np.array_equal(integer_code, fp_code)
+    decoded_equal = np.array_equal(decode_fp32(integer_code, sy, zy), decode_fp32(fp_code, sy, zy))
+    assert codes_equal == decoded_equal == (expected_codes[1] == expected_codes[2])
+    for output in (integer_code, fp_code):
+        verdict = check_gemm(case, output, exact_fallback=True).verdict
+        assert verdict == ('pass' if output.item() == exact_code else 'fail'), (name, verdict)
 
-    assert fp_result.dtype == np.float32
-    assert scaled_result.dtype == np.float64
-    assert exact_code == integer_path_code.item() == 1
-    assert fp_code.item() == 0
-    assert not codes_equal
-    assert not decoded_equal
-    assert check_gemm(case, integer_path_code, exact_fallback=True).verdict == "pass"
-    assert check_gemm(case, fp_code, exact_fallback=True).verdict == "fail"
-
-    print(f"Case: {name}; bias in accumulator units: {sb == sx * sw}")
-    print(f"Exact result: {exact_result}")
-    print(f"Exact code: {exact_code}")
-    print(f"Integer path before rounding: {scaled_result.item()!r} ({scaled_result.dtype})")
-    print(f"FP32 reference before rounding: {fp_result.item()!r} ({fp_result.dtype})")
-    print(f"Integer path code: {integer_path_code.tolist()}")
-    print(f"FP32 reference code: {fp_code.tolist()}")
-    print(f"Integer outputs equal: {codes_equal}")
-    print(f"Decoded outputs equal: {decoded_equal}")
+    print(f'{name}: exact / quantized / FP32 codes = {observed}')
+    print(f'  Before integer rounding: {ideal_argument} (exact), '
+          f'{integer_argument.item()!r} (FP64), {fp_argument.item()!r} (FP32)')
+    print(f'  Integer outputs equal: {codes_equal}. Decoded outputs equal: {decoded_equal}.')
 
 
 def main():
-    print(f"NumPy: {np.__version__}")
-    reproduce("independent bias scale", np.array([[1]], dtype=np.int8),
-              np.array([[1]], dtype=np.int8), np.array([[1]], dtype=np.int8),
-              0.5, 1.0, 2.0**-26, 1.0)
-    reproduce("bias scale = input scale * weight scale",
-              np.full((1, 2048), -128, dtype=np.int8),
-              np.full((2048, 1), -64, dtype=np.int8), np.array([[1]], dtype=np.int32),
-              2.0**-25, 1.0, 2.0**-25, 1.0)
+    print(f'NumPy: {np.__version__}')
+    k = 2**24
+    scale = (k - 1) / 2**49
+    # Expected triples are (ideal code, posted quantized path, posted FP32 path).
+    cases = (
+        ('FP32 loses an independently scaled bias', repeated_dot(sx=0.5, sb=2.0**-26), (1, 1, 0)),
+        ('FP32 loses an accumulator-unit bias',
+         repeated_dot(sx=2.0**-25, sb=2.0**-25, x=-128, w=-64, length=2048), (1, 1, 0)),
+        ('Both paths lose an independently scaled bias', repeated_dot(sx=0.5, sb=2.0**-55), (1, 0, 0)),
+        ('Both paths round up at the output zero point',
+         repeated_dot(sx=scale, sb=scale, x=0, bias=k+1, zy=63), (63, 64, 64)),
+        ('INT32 raw dot wraps before INT64 zero-point correction',
+         repeated_dot(sx=2.0**-16, sw=2.0**-16, sb=2.0**-32, x=-128, zx=-128,
+                      w=-64, bias=0, length=2**18), (0, -1, 0)),
+    )
+    for name, case, expected_codes in cases:
+        reproduce(name, case, expected_codes)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

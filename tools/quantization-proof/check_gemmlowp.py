@@ -1,12 +1,13 @@
-"""Compare the Python arithmetic model with pinned upstream C++ primitives.
+"""Compare the Python model with pinned C++ primitives and the INT8 output stage.
 
-Needs network access and g++. Downloads headers into a temporary directory;
-neither the checkout nor the machine's installed packages are changed.
+Needs network access and g++. Extracts headers from the pinned source archive
+into a temporary directory.
 """
 
 from pathlib import Path
 import random
 import subprocess
+import tarfile
 import tempfile
 from urllib.request import urlopen
 
@@ -37,15 +38,14 @@ def main():
                         requantize(a, multiplier, shift, zero)))
     with tempfile.TemporaryDirectory(prefix='quantization-gemmlowp-') as directory:
         root = Path(directory)
-        for name in ('fixedpoint/fixedpoint.h', 'internal/detect_platform.h'):
-            target = root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with urlopen(f'https://raw.githubusercontent.com/google/gemmlowp/{REVISION}/{name}',
-                         timeout=30) as response:
-                target.write_bytes(response.read())
+        url = f'https://codeload.github.com/google/gemmlowp/tar.gz/{REVISION}'
+        with urlopen(url, timeout=30) as response, tarfile.open(fileobj=response, mode='r|gz') as archive:
+            headers = (m for m in archive if m.isfile() and m.name.endswith('.h'))
+            archive.extractall(root, members=headers, filter='data')
         executable = root / 'probe'
         subprocess.run(['g++', '-std=c++11', '-O2',
-                        '-I', str(root), str(Path(__file__).with_name('gemmlowp_probe.cpp')),
+                        '-I', str(root / f'gemmlowp-{REVISION}'),
+                        str(Path(__file__).with_name('gemmlowp_probe.cpp')),
                         '-o', str(executable)], check=True)
         result = subprocess.run([str(executable)], check=True, text=True, capture_output=True,
                                 input=''.join(f'{line}\n' for line, _ in vectors))

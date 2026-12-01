@@ -19,6 +19,20 @@ PROJECT = Path(__file__).resolve().parent
 ROOT = PROJECT.parent.parent
 ARTICLE = ROOT / '_posts/2026-09-05-quantization-unit-tests-proof.md'
 
+# Keep this inventory independent of the #print commands that produce the reports.
+AXIOM_FREE = frozenset({'correct_iff_fake', 'quantizer_interval_enclosure', 'quantizer_interval_certificate'})
+REQUIRED_REPORTS = AXIOM_FREE | {
+    'Affine.encode_decode', 'Affine.decode_injective', 'Affine.decoded_difference',
+    'Affine.correct_iff_fake_affine', 'Affine.relu_correct', 'centered_dot_expansion',
+    'decoded_dot', 'requantize_argument', 'matmul_reference_entry', 'error_decomposition',
+    'rounding_stable_in_cell', 'quantized_eq_of_error_bound', 'quantized_paths_eq_of_error_bounds',
+    'quantized_paths_eq_of_estimated_center', 'reference_test_iff_in_cell', 'clip_nonexpansive',
+    'quantized_difference_le_one', 'nearestEven_int', 'nearestEven_in_cell',
+    'nearestEven_error_le_half', 'nearestEven_monotone', 'Affine.encode_monotone',
+    'nearestEvenAffine_interval_certificate', 'one_unit_endpoint_can_differ_by_two',
+    'ties_even_not_translation_invariant', 'exact_sum_and_half_round_differ',
+}
+
 
 def run(*args, cwd=ROOT):
     subprocess.run(args, cwd=cwd, check=True)
@@ -36,20 +50,24 @@ def check_python():
         run(sys.executable, '-c', block)
 
 
-def audit_axioms(output, declarations):
+def audit_axioms(output, declarations=REQUIRED_REPORTS):
     reports = dict(re.findall(
         r"'([^']+)' (does not depend on any axioms|depends on axioms:\s*\[[^\]]*\])",
         output))
+    missing = {f'QuantizationProof.{name}' for name in declarations} - reports.keys()
+    if missing:
+        raise AssertionError(f'missing axiom audits: {sorted(missing)}')
     allowed = {'propext', 'Classical.choice', 'Quot.sound'}
-    for declaration in declarations:
-        name = f'QuantizationProof.{declaration}'
-        if name not in reports:
-            raise AssertionError(f'missing axiom audit for {name}')
-        report = reports[name]
+    for name, report in reports.items():
         if report.startswith('depends'):
-            dependencies = {name.strip() for name in report.split('[', 1)[1][:-1].split(',')}
-            if dependencies - allowed:
-                raise AssertionError(f'unexpected axioms for {name}: {dependencies - allowed}')
+            entries = report.split('[', 1)[1][:-1].split(',')
+            dependencies = {dep.strip() for dep in entries if dep.strip()}
+            if name.removeprefix('QuantizationProof.') in AXIOM_FREE and dependencies:
+                raise AssertionError(f'{name} must be axiom-free: {dependencies}')
+            unexpected = dependencies - allowed
+            if unexpected:
+                raise AssertionError(f'unexpected axioms for {name}: {unexpected}')
+    return len(reports)
 
 
 def check_lean():
@@ -63,12 +81,8 @@ def check_lean():
     result.check_returncode()
     if manifest.read_bytes() != locked:
         raise AssertionError('verification changed the dependency lockfile')
-    source = (PROJECT / 'QuantizationProof.lean').read_text()
-    declarations = re.findall(r'^#print axioms (\S+)$', source, re.M)
-    if not declarations:
-        raise AssertionError('no theorem axiom audits found')
-    audit_axioms(result.stdout, declarations)
-    print(f'Lean checked; {len(declarations)} axiom reports accepted.', flush=True)
+    count = audit_axioms(result.stdout)
+    print(f'Lean checked; {count} axiom reports accepted.', flush=True)
 
 
 def main():

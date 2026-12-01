@@ -102,6 +102,21 @@ class IntervalTests(unittest.TestCase):
             self.assertEqual(result.verdict, 'pass')
             self.assertEqual(result.expected, expected)
 
+    def test_masked_integer_has_no_value_to_certify(self):
+        quant = Quantizer(1)
+        case = scalar_case(bias=0)
+        for backing in (0, 1):
+            missing = np.ma.array(backing, mask=True, dtype=np.int8)
+            with self.subTest(backing=backing):
+                for operation in (lambda: Quantizer(missing), lambda: Quantizer(1, missing),
+                                  lambda: replace(case, x=[[missing]]),
+                                  lambda: check_interval(Interval(1, 1), quant, missing),
+                                  lambda: check_gemm(case, [[missing]])):
+                    with self.assertRaisesRegex(ValueError, 'mask'):
+                        operation()
+        present = np.ma.array(1, mask=False, dtype=np.int8)
+        self.assertEqual(check_gemm(case, [[present]]).verdict, 'pass')
+
     def test_invalid_enclosures(self):
         with self.assertRaises(ValueError):
             Interval(1, 0)
@@ -110,6 +125,35 @@ class IntervalTests(unittest.TestCase):
 
 
 class GemmTests(unittest.TestCase):
+    def test_wrapping_encoder_uses_exact_fallback(self):
+        class WrappingInt8(Quantizer):
+            def encode(self, value):
+                return (round(value / self.scale + self.zero_point) + 128) % 256 - 128
+
+        wrap = WrappingInt8(1)
+        case = replace(scalar_case(x=-128, w=-2, bias=0, sx=F(1, 256)), y_quant=(wrap,))
+        self.assertEqual(gemm_intervals(case, 0)[0][0], Interval(0, 256))
+        self.assertEqual((wrap.encode(0), wrap.encode(256)), (0, 0))
+        self.assertEqual(exact_gemm(case), ((1,),))
+        for candidate, verdict in ((0, 'fail'), (1, 'pass')):
+            result = check_gemm(case, [[candidate]], precision_bits=0)
+            self.assertEqual(result.verdict, 'inconclusive')
+            self.assertIsNone(result.elements[0][0].code_bounds)
+            exact = check_gemm(case, [[candidate]], 0, exact_fallback=True)
+            self.assertEqual(exact.verdict, verdict)
+            self.assertEqual(exact.elements[0][0].method, 'exact')
+        self.assertEqual(check_interval(Interval(1, 1), wrap, 1).verdict, 'pass')
+
+    def test_custom_input_decoder_encloses_the_value_it_represents(self):
+        class ShiftedDecoder(Quantizer):
+            def decode(self, code):
+                return super().decode(code) + 1
+
+        case = replace(scalar_case(bias=0), x_quant=ShiftedDecoder(1))
+        self.assertEqual(exact_gemm(case), ((2,),))
+        self.assertEqual(gemm_intervals(case, 0)[0][0], Interval(2, 2))
+        self.assertEqual(check_gemm(case, [[1]], 0).verdict, 'fail')
+
     def test_fixed_width_fraction_preserves_interval_and_exact_verdicts(self):
         cases = (
             (1, 256, 511, 24, 1, 'interval'),

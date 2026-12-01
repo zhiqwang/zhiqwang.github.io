@@ -16,6 +16,9 @@ def integer(value):
     """Accept a scalar integer code, including tensor-library integer scalars."""
     if getattr(value, "ndim", 0) != 0:
         raise ValueError("an integer code must be a scalar")
+    mask = getattr(value, "mask", None)
+    if mask is not None and not callable(mask) and bool(mask):
+        raise ValueError("a masked scalar has no integer value")
     dtype = getattr(value, "dtype", None)
     kind = getattr(dtype, "kind", None)
     if dtype is not None and kind is None:
@@ -146,13 +149,21 @@ class GemmCase:
             self.bias_quant[j].decode(code)
 
 
+def _decoded_entry(case, row, j):
+    products = (exact_value(case.x_quant.decode(code))
+                * exact_value(case.w_quant[j].decode(case.w[k][j]))
+                for k, code in enumerate(row))
+    return sum(products, Fraction(0)) + exact_value(case.bias_quant[j].decode(case.bias[j]))
+
+
+def _exact_entry(case, row, j):
+    return integer(case.y_quant[j].encode(_decoded_entry(case, row, j)))
+
+
 def exact_gemm(case):
     """Independent DQ -> products -> sum+bias -> Q path, using Fractions."""
-    return tuple(tuple(case.y_quant[j].encode(
-        sum((case.x_quant.decode(code) * case.w_quant[j].decode(case.w[k][j])
-             for k, code in enumerate(row)), Fraction(0))
-        + case.bias_quant[j].decode(case.bias[j]))
-        for j in range(len(case.y_quant))) for row in case.x)
+    return tuple(tuple(_exact_entry(case, row, j) for j in range(len(case.y_quant)))
+                 for row in case.x)
 
 
 def gemm_intervals(case, precision_bits=24):
@@ -161,8 +172,15 @@ def gemm_intervals(case, precision_bits=24):
     Centered dot products are exact Python integers. Enclose sx*sw and sb on a
     dyadic grid, then multiply intervals by the integer dot/bias and add them.
     The construction also works for negative dots, cancellation and saturation.
-    Endpoint output quantization is performed exactly by Quantizer.encode.
+    Custom decoders use an enclosure of the directly evaluated rational result.
     """
+    # A custom decoder need not equal scale * (code - zero_point).
+    if any(type(q) is not Quantizer for q in (case.x_quant, *case.w_quant, *case.bias_quant)):
+        return tuple(
+            tuple(Interval.enclose(_decoded_entry(case, row, j), precision_bits)
+                  for j in range(len(case.y_quant)))
+            for row in case.x
+        )
     products = tuple(Interval.enclose(case.x_quant.scale * q.scale, precision_bits)
                      for q in case.w_quant)
     biases = tuple(Interval.enclose(q.scale, precision_bits) for q in case.bias_quant)
@@ -186,14 +204,23 @@ Verdict = Literal["pass", "fail", "inconclusive"]
 class ElementCheck:
     verdict: Verdict
     actual: int
-    code_bounds: tuple[int, int]
+    code_bounds: tuple[int, int] | None
     expected: int | None
     method: Literal["interval", "exact"] = "interval"
 
 
 def check_interval(interval, quantizer, actual):
+    """Check an interval in decoded output units.
+
+    A custom encoder can be evaluated at a singleton. On a wider interval its
+    code bounds are unknown, since overriding encode can break monotonicity.
+    """
     actual = integer(actual)
-    lower, upper = quantizer.encode(interval.lower), quantizer.encode(interval.upper)
+    singleton = interval.lower == interval.upper
+    if not singleton and type(quantizer) is not Quantizer:
+        return ElementCheck("inconclusive", actual, None, None)
+    lower = integer(quantizer.encode(interval.lower))
+    upper = lower if singleton else quantizer.encode(interval.upper)
     expected = lower if lower == upper else None
     if actual < lower or actual > upper:
         verdict = "fail"
@@ -212,20 +239,18 @@ class GemmCheck:
 
 
 def check_gemm(case, actual, precision_bits=24, exact_fallback=False):
+    """Compare output code values. Exact fallback can decide inconclusive intervals."""
     actual = _code_tensor(actual, 2)
     if len(actual) != len(case.x) or any(len(row) != len(case.y_quant) for row in actual):
         raise ValueError("candidate output shape must be m by n")
     intervals = gemm_intervals(case, precision_bits)
-    exact = None
     results = []
     for i, row in enumerate(intervals):
         checks = []
         for j, interval in enumerate(row):
             result = check_interval(interval, case.y_quant[j], actual[i][j])
             if result.verdict == "inconclusive" and exact_fallback:
-                if exact is None:
-                    exact = exact_gemm(case)
-                expected = exact[i][j]
+                expected = _exact_entry(case, case.x[i], j)
                 result = ElementCheck("pass" if result.actual == expected else "fail",
                                       result.actual, result.code_bounds, expected, "exact")
             checks.append(result)

@@ -17,6 +17,10 @@ class GemmlowpTests(unittest.TestCase):
         self.assertEqual(rounding_right_shift(-1, 1), -1)
         self.assertEqual(rounding_right_shift(INT32_MIN, 0), INT32_MIN)
 
+    def test_negative_halfway_in_composed_output_stage(self):
+        self.assertEqual(high_mul(-2, 2**30), -1)
+        self.assertEqual(requantize(-2, 2**30, 1, zero_point=0), -1)
+
     def test_backend_agreement_is_different_from_ideal_agreement(self):
         # The effective exact multiplier is 1/4. Two rounding stages give 1.
         self.assertEqual(dot_output([1], [1], 2**30, 1), 1)
