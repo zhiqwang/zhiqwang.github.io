@@ -13,12 +13,28 @@ from typing import Literal
 
 
 def integer(value):
-    """Accept integer codes, without silently truncating floats or booleans."""
-    # NumPy 2.2.6 still accepts boolean scalars through operator.index().
+    """Accept a scalar integer code, including tensor-library integer scalars."""
+    if getattr(value, "ndim", 0) != 0:
+        raise ValueError("an integer code must be a scalar")
     dtype = getattr(value, "dtype", None)
-    if isinstance(value, bool) or getattr(dtype, "kind", None) == "b":
+    kind = getattr(dtype, "kind", None)
+    if dtype is not None and kind is None:
+        # PyTorch dtypes lack a NumPy kind. item() preserves the scalar's type.
+        item = getattr(value, "item", None)
+        if callable(item):
+            value = item()
+    if isinstance(value, bool) or kind == "b":
         raise TypeError("a code must be an integer, not a boolean")
     return operator.index(value)
+
+
+def _code_tensor(values, ndim):
+    """Check the original rank before copying integer codes into tuples."""
+    if getattr(values, "ndim", ndim) != ndim:
+        raise ValueError(f"expected a rank-{ndim} tensor of integer codes")
+    if ndim == 1:
+        return tuple(integer(code) for code in values)
+    return tuple(_code_tensor(row, ndim - 1) for row in values)
 
 
 def exact_value(value):
@@ -28,11 +44,12 @@ def exact_value(value):
     Use Fraction explicitly when the specification instead means a rational.
     """
     if isinstance(value, Fraction):
-        return value
+        # A Fraction constructed from NumPy integers can retain their fixed width.
+        return Fraction(int(value.numerator), int(value.denominator))
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("the numerical contract requires finite values")
-        return Fraction.from_float(value)
+        return Fraction.from_float(float(value))
     return Fraction(integer(value))
 
 
@@ -105,9 +122,8 @@ class GemmCase:
 
     def __post_init__(self):
         for name in ("x", "w"):
-            object.__setattr__(self, name, tuple(
-                tuple(integer(q) for q in row) for row in getattr(self, name)))
-        object.__setattr__(self, "bias", tuple(integer(q) for q in self.bias))
+            object.__setattr__(self, name, _code_tensor(getattr(self, name), 2))
+        object.__setattr__(self, "bias", _code_tensor(self.bias, 1))
         for name in ("w_quant", "bias_quant", "y_quant"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         n = len(self.y_quant)
@@ -196,7 +212,7 @@ class GemmCheck:
 
 
 def check_gemm(case, actual, precision_bits=24, exact_fallback=False):
-    actual = tuple(tuple(integer(q) for q in row) for row in actual)
+    actual = _code_tensor(actual, 2)
     if len(actual) != len(case.x) or any(len(row) != len(case.y_quant) for row in actual):
         raise ValueError("candidate output shape must be m by n")
     intervals = gemm_intervals(case, precision_bits)

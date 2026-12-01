@@ -1,7 +1,7 @@
 ---
 title: 'Testing Quantized Operators: From First Principles to Mathematical Proof'
 date: 2026-09-05 13:25:00 +0800
-last_modified_at: 2026-12-01 17:07:00 +0800
+last_modified_at: 2026-12-01 21:28:00 +0800
 permalink: /posts/quantization-unit-tests-proof/
 description: 'Prove the exact reference contract for quantized operators and understand why matching inputs does not guarantee bitwise agreement with a floating-point reference.'
 categories: [Machine Learning]
@@ -112,7 +112,7 @@ The notation used throughout the article is:
 
 For tensors, quantization acts element by element. Quantized weights and biases count as inputs too, each with their own parameters. The notation initially uses one scale and zero point per tensor. The equivalence proof also applies to fixed parameters per channel, provided every element uses the correct positive scale and zero point.
 
-The placement of rounding is part of the specification. This article puts $z$ inside $R$. With ties to even, $R(0.5+1)=2$, while $R(0.5)+1=1$. Choose the convention from the specification before testing the implementation. If both the kernel and its reference move $z$ outside $R$, they agree on code $1$ even though this contract requires $2$.
+The placement of rounding is part of the specification. This article puts $z$ inside $R$. With ties to even, $R(0.5+1)=2$ and $R(0.5)+1=1$. If the output range contains both codes, a kernel and a reference that both move $z$ outside $R$ agree on code $1$ even though the contract requires $2$. With output range $[0,1]$, clipping maps both results to $1$. Choose the convention from the specification before testing the implementation.
 
 This distinction also appears in [PyTorch's quantized convolution tests, v2.5.1][pytorch-convolution]. Their comments give a ties-to-even example in which changing the order of rounding and zero-point addition changes the result by one code. Those tests explicitly accommodate that difference with `decimal=0`. This is a comparison policy for those tests, not a general allowance for one-code errors in quantized kernels.
 
@@ -419,7 +419,9 @@ The factor $s_Xs_W/s_Y$ converts the accumulator into output-code units. This co
 
 An implementation satisfies the ideal specification if it computes Equation (6) without unintended overflow and performs Equation (7) with the required arithmetic. Both conditions matter: low-bit inputs do not imply that their products or sums fit in the same low-bit type. Widening must also happen before a subtraction or multiplication that could overflow.
 
-A useful special case is $s_b=s_Xs_W$ and $z_b=0$, which puts the bias in the same units as the accumulator. LiteRT's [8-bit quantization specification](https://developers.google.com/edge/litert/conversion/tensorflow/quantization/quantization_spec) uses this relationship for convolution biases. The general formula above allows other bias parameters.
+When $s_b=s_Xs_W$ **as exact values** and $z_b=0$, the bias code can be added directly to $T_{ij}$ before requantization. A contract can define the bias scale implicitly as that product. LiteRT specifies the input-scale product for convolution biases. [LiteRT 8-bit quantization specification](https://developers.google.com/edge/litert/conversion/tensorflow/quantization/quantization_spec)
+
+When $s_b$ is supplied as separate FP32 metadata, Equation (7) uses the value of those stored bits. For example, take $s_X=s_W=1+2^{-23}$. Their exact product is $1+2^{-22}+2^{-46}$, but the nearest FP32 product stored in $s_b$ is $1+2^{-22}$. Let $T_{ij}=0$, $c_j=1$, $s_Y=2s_b$, and all zero points be zero. With nearest-even rounding and an output range containing $0$ and $1$, Equation (7) gives $R(s_b/s_Y)=R(1/2)=0$. Folding the bias into the accumulator would give $R(s_Xs_W/s_Y)=1$, since its argument is just above $1/2$.
 
 #### A checkable accumulation bound
 
@@ -432,7 +434,7 @@ M_W&=\max_{b\in C_W}|b-z_W|.
 \end{aligned}
 $$
 
-Suppose $s_b=s_Xs_W$. The integer added to the accumulator is then $c_{\mathrm{acc}}=c-z_b$, where $c$ is the stored bias code. Assume the widened operands and centered subtractions fit INT32. For a nonempty dot product, a sufficient condition for each product, every accumulation prefix and the final bias addition to fit INT32 is
+Suppose the exact scale equality $s_b=s_Xs_W$ holds. The integer added to the accumulator is then $c_{\mathrm{acc}}=c-z_b$, where $c$ is the stored bias code. Assume the widened operands and centered subtractions fit INT32. For a nonempty dot product, a sufficient condition for each product, every accumulation prefix and the final bias addition to fit INT32 is
 
 $$
 \begin{equation}
@@ -887,7 +889,7 @@ The same proof covers saturation plateaus. With this quantizer, $Q(128)=Q(130)=1
 
 ### An executable GEMM certificate
 
-The companion [oracle implementation](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/oracle.py) makes the enclosure construction explicit for rational GEMM. It accepts nonempty integer matrices and fixed quantizers, with separate weight, bias and output parameters for each output column. It validates shapes, legal input codes, positive finite scales and nonempty code ranges.
+The companion [oracle implementation](https://github.com/zhiqwang/zhiqwang.github.io/blob/main/tools/quantization-proof/oracle.py) makes the enclosure construction explicit for rational GEMM. It accepts nonempty integer matrices and fixed quantizers, with separate weight, bias and output parameters for each output column. It validates shapes, legal input codes, positive finite scales and nonempty code ranges. For tensor inputs and candidate outputs, it checks rank before iterating and requires each code to be a scalar integer. This catches boolean codes and extra singleton dimensions before integer conversion can erase the distinction.
 
 For each output, it computes the centered dot product $T$ using unbounded Python integers. At precision $b$, it encloses a rational coefficient $v$ by outward rounding onto a dyadic grid:
 
@@ -898,7 +900,9 @@ I_b(v)=\left[\frac{\lfloor 2^b v\rfloor}{2^b},\frac{\lceil 2^b v\rceil}{2^b}\rig
 \end{equation}
 $$
 
-The decoded result is enclosed by $T I_b(s_Xs_W)+(c-z_b)I_b(s_b)$. Multiplication by a negative integer reverses the interval endpoints; interval addition adds lower endpoints and upper endpoints separately. All of these calculations use exact integers or `Fraction`, so they introduce no unaccounted floating-point rounding. The final quantizer evaluates both endpoints exactly, using the stored output scale. This encloses the ideal result; it is not an error model for FP32 accumulation.
+The decoded result is enclosed by $T I_b(s_Xs_W)+(c-z_b)I_b(s_b)$. Multiplication by a negative integer reverses the interval endpoints. Interval addition adds lower endpoints and upper endpoints separately.
+
+A `Fraction` can retain a NumPy integer as its numerator or denominator. For example, rounding `Fraction(np.int32(256), 511)` outward at $b=24$ requires the numerator $256\cdot2^{24}=2^{32}$. With NumPy's default INT32 scalar arithmetic that product wraps to zero and gives a false enclosure. The oracle converts both components to Python `int` before arithmetic, so the enclosure and the exact fallback both use unbounded integers. The final quantizer evaluates both endpoints exactly with the stored output scale. This certifies the ideal GEMM result. FP32 accumulation needs separate bounds on its rounding errors.
 
 `check_gemm` returns one of three verdicts for each element and for the tensor:
 
