@@ -15,18 +15,16 @@ permissions:
 
 jobs:
   verify:
+    name: Python 3.12, Lean and gemmlowp
     runs-on: ubuntu-latest
     env:
       MATHLIB_NO_CACHE_ON_UPDATE: '1'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          python-version: '3.10'
-          cache: pip
-          cache-dependency-path: tools/quantization-proof/requirements.txt
-      - name: Install pinned numerical dependency
-        run: python -m pip install -r tools/quantization-proof/requirements.txt
+          version: '0.13.9'
+          working-directory: tools/quantization-proof
       - name: Set up the pinned Lean toolchain
         uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
@@ -40,7 +38,25 @@ jobs:
             Mathlib.Algebra.Order.Floor.Ring Mathlib.Algebra.BigOperators.Fin \
             Mathlib.Tactic.FieldSimp Mathlib.Tactic.Linarith \
             Mathlib.Tactic.NormNum Mathlib.Tactic.Ring
-      - name: Check proofs, article examples, numerical tests and backend model
-        run: python tools/quantization-proof/verify.py --backend
+      - name: Check NumPy 2.x, the Lean proofs and the backend model
+        working-directory: tools/quantization-proof
+        run: uv run --locked python verify.py --backend
       - name: Confirm dependency revisions stayed locked
-        run: git diff --exit-code -- tools/quantization-proof/lake-manifest.json
+        run: git diff --exit-code -- tools/quantization-proof/lake-manifest.json tools/quantization-proof/uv.lock
+
+  python-compatibility:
+    name: Python ${{ matrix.python }} with NumPy 2.x
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.9'
+          working-directory: tools/quantization-proof
+      - name: Check the Python suite
+        working-directory: tools/quantization-proof
+        run: uv run --locked --python ${{ matrix.python }} python verify.py --python-only

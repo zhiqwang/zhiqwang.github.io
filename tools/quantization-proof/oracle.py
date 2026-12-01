@@ -14,9 +14,11 @@ from typing import Literal
 
 def integer(value):
     """Accept integer codes, without silently truncating floats or booleans."""
-    if isinstance(value, bool):
+    # NumPy 2.2.6 still accepts boolean scalars through operator.index().
+    dtype = getattr(value, "dtype", None)
+    if isinstance(value, bool) or getattr(dtype, "kind", None) == "b":
         raise TypeError("a code must be an integer, not a boolean")
-    return int(operator.index(value))
+    return operator.index(value)
 
 
 def exact_value(value):
@@ -221,8 +223,8 @@ def check_gemm(case, actual, precision_bits=24, exact_fallback=False):
 def centered_dot_bound(length, x_quant, w_quant, bias=0):
     """Absolute bound on every direct accumulation prefix, including bias.
 
-    bias must already be in accumulator units. This is NOT a bound on the
-    separate intermediate terms of the expanded zero-point-correction formula.
+    Pass the integer addend as bias. For a stored code c with zero point zb
+    and scale sx*sw, this is c - zb. The bound applies to the centered form.
     """
     length, bias = integer(length), integer(bias)
     if length < 0:
@@ -235,6 +237,7 @@ def centered_dot_bound(length, x_quant, w_quant, bias=0):
 def checked_centered_dot(x, w, zx=0, zw=0, bias=0, bits=32):
     """Scalar signed-integer model: widen, subtract, multiply, sum, then bias.
 
+    bias is the centered integer addend in accumulator units.
     Reject overflow at each step, even if later cancellation would hide it.
     This is a checked model, not an emulator of hardware wraparound/saturation.
     """

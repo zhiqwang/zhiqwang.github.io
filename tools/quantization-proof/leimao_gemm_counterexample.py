@@ -3,13 +3,12 @@
 Source of the computation paths:
 https://leimao.github.io/article/Neural-Networks-Quantization/
 
-This reduced reproduction was checked against the functions posted in that
-article, using Python 3.10 and NumPy 1.26.4. Every zero point is zero, so the
-zero-point correction terms vanish. It does not download or execute web code.
+Every zero point is zero, so the zero-point correction terms vanish. The
+Python float scales and NumPy array dtypes reproduce the two arithmetic paths.
 
-Run from the repository root:
-    uv run --no-project --python 3.10 --with numpy==1.26.4 \
-        python tools/quantization-proof/leimao_gemm_counterexample.py
+Run from this directory.
+
+    uv run --locked python leimao_gemm_counterexample.py
 """
 
 from fractions import Fraction
@@ -40,7 +39,7 @@ def reproduce(name, x_code, w_code, b_code, sx, sw, sb, sy):
     scaled_result = scaled_bias + accumulator * (sx * sw / sy)
     integer_path_code = output_codes(scaled_result, 1.0)
 
-    case = GemmCase(x_code.tolist(), w_code.tolist(), b_code[0].tolist(),
+    case = GemmCase(x_code, w_code, b_code[0],
                     Quantizer(sx), (Quantizer(sw),),
                     (Quantizer(sb, qmin=-2**31, qmax=2**31-1),), (Quantizer(sy),))
     exact_result = sum(Fraction(int(a)) * Fraction.from_float(sx)
@@ -59,8 +58,8 @@ def reproduce(name, x_code, w_code, b_code, sx, sw, sb, sy):
     assert fp_code.item() == 0
     assert not codes_equal
     assert not decoded_equal
-    assert check_gemm(case, integer_path_code.tolist(), exact_fallback=True).verdict == "pass"
-    assert check_gemm(case, fp_code.tolist(), exact_fallback=True).verdict == "fail"
+    assert check_gemm(case, integer_path_code, exact_fallback=True).verdict == "pass"
+    assert check_gemm(case, fp_code, exact_fallback=True).verdict == "fail"
 
     print(f"Case: {name}; bias in accumulator units: {sb == sx * sw}")
     print(f"Exact result: {exact_result}")
